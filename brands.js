@@ -8,14 +8,11 @@
 // To add or change a brand: edit this file, git push, git pull on the VPS,
 // pm2 restart. Nothing else needs to change.
 //
-// PRODUCT CATALOG: the owner is generating one XML feed PER SITE from the
-// same template (9 files total), each with that site's own product URLs and
-// only the products that site actually sells. Each file goes on the VPS at:
-//   /opt/chat/data/<slug>-feed.xml
-// e.g. tilesbay-feed.xml, findstone-feed.xml, stackedstone-feed.xml, etc.
-// lib/catalog.js reads data/<brand.slug>-feed.xml by default — no per-brand
-// config needed here unless a brand's file is named differently, in which
-// case set `feedFile: 'whatever.xml'` on that brand below.
+// PRODUCTS come live from each store's /graphql (lib/store.js). Each brand needs:
+//   storeCode  its Magento store code, sent as the Store header. Without it every
+//              domain answers as Tilesbay.
+//   websiteId  its Magento website id, which the product pages add to the end of
+//              each product code.
 
 const DEFAULT = {
   // fallbacks used if a brand omits a field
@@ -45,6 +42,8 @@ export const BRANDS = {
     accent: '#e11d2e',
     accentSoft: 'rgba(225,29,46,0.10)',
     domain: 'https://www.tilesbay.com',
+    storeCode: 'tilesbay_english',
+    websiteId: '2',
     contact: { email: 'csr@tilesbay.com', phone: '(855) 740-5157' },
     zammadChatId: 1,
     zammadGroup: 'TB',
@@ -61,6 +60,8 @@ export const BRANDS = {
     accent: '#6f7a4a',
     accentSoft: 'rgba(111,122,74,0.12)',
     domain: 'https://www.findstone.us',
+    storeCode: 'findstone_english',
+    websiteId: '3',
     contact: { email: 'contact@findstone.us', phone: '(949) 484-5371' },
     zammadChatId: 2,
     zammadGroup: 'FS',
@@ -77,6 +78,8 @@ export const BRANDS = {
     accent: '#2f6ca6',
     accentSoft: 'rgba(47,108,166,0.10)',
     domain: 'https://www.flooringntile.com',
+    storeCode: 'flooringntile_english',
+    websiteId: '4',
     contact: { email: 'info@flooringntile.com', phone: '(732) 723-7314' },
     zammadChatId: 3,
     zammadGroup: 'FnT',
@@ -93,6 +96,8 @@ export const BRANDS = {
     accent: '#3a8dd8',
     accentSoft: 'rgba(58,141,216,0.10)',
     domain: 'https://www.backsplash-tile.us',
+    storeCode: 'backsplash_tile',
+    websiteId: '6',
     contact: { email: 'support@backsplash-tile.us', phone: '(855) 740-5157' },
     zammadChatId: 4,
     zammadGroup: 'BT',
@@ -109,6 +114,8 @@ export const BRANDS = {
     accent: '#2f5f5b',
     accentSoft: 'rgba(47,95,91,0.11)',
     domain: 'https://www.floor-tiles.us',
+    storeCode: 'floor_tiles',
+    websiteId: '7',
     contact: { email: 'sales@floor-tiles.us', phone: '(214) 440-3610' },
     zammadChatId: 5,
     zammadGroup: 'FT',
@@ -125,6 +132,8 @@ export const BRANDS = {
     accent: '#3f7d9e',
     accentSoft: 'rgba(63,125,158,0.11)',
     domain: 'https://www.patio-pavers.us',
+    storeCode: 'patio_pavers_us',
+    websiteId: '8',
     contact: { email: 'care@patio-pavers.us', phone: '(480) 866-9660' },
     zammadChatId: 6,
     zammadGroup: 'PP',
@@ -141,6 +150,8 @@ export const BRANDS = {
     accent: '#00a9c7',
     accentSoft: 'rgba(0,169,199,0.10)',
     domain: 'https://www.porcelain-tile.us',
+    storeCode: 'porcelain_tile',
+    websiteId: '9',
     contact: { email: 'csr@porcelain-tile.us', phone: '(904) 478-8200' },
     zammadChatId: 7,
     zammadGroup: 'PT',
@@ -157,6 +168,8 @@ export const BRANDS = {
     accent: '#4f8a86',
     accentSoft: 'rgba(79,138,134,0.11)',
     domain: 'https://www.stacked-stone.us',
+    storeCode: 'stacked_stone',
+    websiteId: '10',
     contact: { email: 'support@stacked-stone.us', phone: '(404) 905-9675' },
     zammadChatId: 8,
     zammadGroup: 'SS',
@@ -173,6 +186,8 @@ export const BRANDS = {
     accent: '#8a6d43',
     accentSoft: 'rgba(138,109,67,0.12)',
     domain: 'https://www.luxury-vinyl-plank-flooring.com',
+    storeCode: 'luxury_vinyl_plank_flooring',
+    websiteId: '12',
     contact: { email: 'sales@luxury-vinyl-plank-flooring.com', phone: '(248) 864-0911' },
     zammadChatId: 9,
     zammadGroup: 'LVP',
@@ -192,7 +207,7 @@ export function costSettings(slug) {
   return { smallOrderFee, smallOrderCutoff, ratesFile };
 }
 
-// Only the fields the widget/browser is allowed to see (no api keys, no feed url).
+// Only the fields the widget/browser is allowed to see (no store codes or Zammad groups).
 export function publicBrandConfig(slug) {
   const b = getBrand(slug);
   return {
