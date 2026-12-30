@@ -22,29 +22,57 @@
 import { config } from 'dotenv';
 config({ path: '.env.local' });
 
-import { getClientIp, geoLookup } from '../lib/geoip.js';
+import fs from 'fs';
+import path from 'path';
+import { geoLookup } from '../lib/geoip.js';
 import { BRANDS } from '../brands.js';
+import { sorry, tooLong } from '../lib/guard.js';
 
 const ZAMMAD_API_URL = process.env.ZAMMAD_API_URL || 'http://localhost:8080/api/v1';
 const ZAMMAD_API_TOKEN = process.env.ZAMMAD_API_TOKEN || '';
 const DEFAULT_GROUP = process.env.ZAMMAD_GROUP || 'TB';
 
-// client_id -> { ticketId, lastSeen }
-const sessionTickets = new Map();
+// client_id -> { ticketId, lastSeen }, kept in a file so a restart doesn't split a
+// chat into two tickets.
+const TICKETS_FILE = process.env.CHAT_TICKETS_FILE || path.join(process.cwd(), 'data', 'chat-tickets.json');
+const sessionTickets = loadTickets();
 
-// purge stale entries every 30 min (entries older than 6h)
-setInterval(() => {
-  const cutoff = Date.now() - 6 * 60 * 60 * 1000;
-  for (const [k, v] of sessionTickets.entries()) {
-    if ((v.lastSeen || 0) < cutoff) sessionTickets.delete(k);
+function loadTickets() {
+  try {
+    return new Map(JSON.parse(fs.readFileSync(TICKETS_FILE, 'utf8')));
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.error(`[tickets] could not read ${TICKETS_FILE}: ${e.message}`);
+    return new Map();
   }
-}, 30 * 60 * 1000).unref();
-
-function setCors(res) {
-  res.setHeader('Access-Control-Allow-Origin', process.env.ALLOWED_ORIGIN || '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 }
+
+// ponytail: rewrites the whole file on every message, about 1 ms for thousands of
+// open chats. Written to a second file first, so a crash can't leave half a file.
+function saveTickets() {
+  try {
+    fs.mkdirSync(path.dirname(TICKETS_FILE), { recursive: true });
+    fs.writeFileSync(`${TICKETS_FILE}.tmp`, JSON.stringify([...sessionTickets]), { mode: 0o600 });
+    fs.renameSync(`${TICKETS_FILE}.tmp`, TICKETS_FILE);
+  } catch (e) {
+    console.error(`[tickets] could not save ${TICKETS_FILE}: ${e.message}`);
+  }
+}
+
+function remember(clientId, ticketId) {
+  sessionTickets.set(clientId, { ticketId, lastSeen: Date.now() });
+  saveTickets();
+}
+
+// drop entries older than 6h, at startup and then every 30 min
+function dropOld() {
+  const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+  for (const [k, v] of sessionTickets) {
+    if (!(v?.lastSeen >= cutoff)) sessionTickets.delete(k);
+  }
+}
+dropOld();
+setInterval(() => { dropOld(); saveTickets(); }, 30 * 60 * 1000).unref();
+
 function authHeaders() {
   return {
     'Content-Type': 'application/json',
@@ -253,17 +281,15 @@ async function enrichZammadCustomer({ name, email, phone }) {
 }
 
 export default async function handler(req, res) {
-  setCors(res);
-  if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
 
   try {
-    if (!ZAMMAD_API_TOKEN) {
-      return res.status(500).json({ ok: false, error: 'Server missing ZAMMAD_API_TOKEN' });
-    }
+    if (!ZAMMAD_API_TOKEN) throw new Error('ZAMMAD_API_TOKEN is not set');
 
     const { action, client_id } = req.body || {};
-    if (!client_id) return res.status(400).json({ ok: false, error: 'client_id required' });
+    if (typeof client_id !== 'string' || !client_id || client_id.length > 64) {
+      return res.status(400).json({ ok: false, error: 'client_id required' });
+    }
 
     const existing = sessionTickets.get(client_id);
 
@@ -271,7 +297,7 @@ export default async function handler(req, res) {
       const { group, agentName } = req.body;
       if (existing && existing.ticketId) {
         await upgradeTicketForHandoff(existing.ticketId, group, agentName);
-        existing.lastSeen = Date.now();
+        remember(client_id, existing.ticketId);
         return res.status(200).json({ ok: true, ticket_id: existing.ticketId });
       }
       // no prior ticket (rare) — nothing to upgrade
@@ -300,7 +326,7 @@ export default async function handler(req, res) {
             type: 'note', internal: true, sender: 'Agent',
           }),
         }).catch(() => {});
-        existing.lastSeen = Date.now();
+        remember(client_id, existing.ticketId);
       }
 
       return res.status(200).json({ ok: true, customer_id: customerId, ticket_id: existing ? existing.ticketId : null });
@@ -309,30 +335,30 @@ export default async function handler(req, res) {
     // default action: 'message'
     const { brand, customerMsg, botReply, name, email, url, deviceType, pageHistory } = req.body;
     if (!customerMsg) return res.status(400).json({ ok: false, error: 'customerMsg required' });
+    if (tooLong(customerMsg)) return sorry(req, res, 400, 'That message is too long for us to read. Please send a shorter one');
 
     if (existing && existing.ticketId) {
       await appendExchange(existing.ticketId, customerMsg, botReply || '');
-      existing.lastSeen = Date.now();
+      remember(client_id, existing.ticketId);
       return res.status(200).json({ ok: true, ticket_id: existing.ticketId, created: false });
     }
 
     // First message — look up visitor's location from their IP using the
     // shared cache (same lookup /api/chat used a moment ago is served free).
-    const clientIp = getClientIp(req);
-    const geo = await geoLookup(clientIp);
+    const geo = await geoLookup(req.ip);
     const location = geo ? geo.label : null;
 
     const ticketId = await createTicket({
       brand, customerMsg, botReply: botReply || '', name, email, url,
       location, deviceType, pageHistory,
     });
-    if (!ticketId) return res.status(502).json({ ok: false, error: 'create failed' });
+    if (!ticketId) throw new Error('no ticket was created');
 
-    sessionTickets.set(client_id, { ticketId, lastSeen: Date.now() });
+    remember(client_id, ticketId);
     return res.status(200).json({ ok: true, ticket_id: ticketId, created: true });
   } catch (err) {
     console.error('chat-ticket error:', err);
-    return res.status(500).json({ ok: false, error: err.message });
+    return sorry(req, res, 500, 'Something went wrong on our side. Please try again in a moment');
   }
 }
 

@@ -33,8 +33,10 @@
   const UPLOAD_URL = `${BACKEND_ORIGIN}/api/upload`;
   const ALIAS_URL = `${BACKEND_ORIGIN}/api/agent-alias`;
 
-  // Stable id for THIS conversation
-  const CLIENT_ID = 'tbc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+  // Id for THIS conversation. It is all the server needs to add to this chat's
+  // ticket, so it must be impossible to guess. (randomUUID is missing in older
+  // browsers and on http pages.)
+  const CLIENT_ID = crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 
   // ---------- Visitor tracking ----------
   var pageHistory = [];
@@ -694,6 +696,7 @@
   let brandName = '';
   let brandHeader = 'Assistant';
   let brandEmail = '';
+  let brandPhone = '';
   let brandChatId = 1;
   let brandGreeting = "Hi! I can help you find the right product or work out how much you need. What are you working on?";
 
@@ -713,6 +716,7 @@
           messagesEl.querySelectorAll('.tbc-row.bot .tbc-row-avatar').forEach(function (a) { a.textContent = avatarFor('bot'); });
         }
         if (cfg.contact && cfg.contact.email) brandEmail = cfg.contact.email;
+        if (cfg.contact && cfg.contact.phone) brandPhone = cfg.contact.phone;
         if (cfg.zammadChatId) brandChatId = cfg.zammadChatId;
         if (cfg.greeting) {
           brandGreeting = cfg.greeting;
@@ -728,6 +732,10 @@
   })();
 
   // ---------- Helpers ----------
+  // For when the server can't be reached. Its own errors already read like this.
+  function sorryText(line) {
+    return line + (brandEmail ? ', or reach us at ' + brandEmail + (brandPhone ? ' or ' + brandPhone : '') : '') + '.';
+  }
   function escapeHtml(s) {
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
@@ -897,24 +905,19 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          brand: BRAND,
           client_id: CLIENT_ID,
           image_base64: base64,
           filename: file.name || 'photo.jpg',
         }),
       })
         .then(function (r) { return r.json(); })
+        .catch(function () { return {}; })
         .then(function (data) {
           var msgs = messagesEl.querySelectorAll('.tbc-msg.system');
           var last = msgs[msgs.length - 1];
           if (last && last.textContent.indexOf('Uploading') !== -1) last.remove();
-          if (data && data.ok) {
-            addMessage('system', 'Photo sent.', false);
-          } else {
-            addMessage('system', 'Could not upload photo: ' + (data.error || 'unknown error'), false);
-          }
-        })
-        .catch(function () {
-          addMessage('system', 'Failed to upload photo. Please try again.', false);
+          addMessage('system', data.ok ? 'Photo sent.' : data.error || sorryText("We couldn't add your photo. Please try again in a moment"), false);
         });
     };
     reader.readAsDataURL(file);
@@ -989,13 +992,14 @@
       const res = await fetch(BACKEND_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: history, brand: BRAND }),
+        body: JSON.stringify({ messages: history.slice(-40), brand: BRAND }),
       });
       const data = await res.json();
       hideTyping();
 
       if (data.error) {
-        addMessage('bot', `Sorry, something went wrong: ${data.error}`);
+        history.pop(); // not answered, so don't send it again with the next one
+        addMessage('bot', data.error);
       } else {
         if (data.contact && data.contact.email) {
           capturedContact = {
@@ -1006,8 +1010,9 @@
           sendContactUpdate(capturedContact);
         }
         let reply = data.reply || '';
-        const wantsHandoff = /\[\[HANDOFF\]\]/i.test(reply);
-        reply = reply.replace(/\[\[HANDOFF\]\]/gi, '').trim();
+        const HANDOFF = /\[+\s*HANDOFF\s*\]+/gi; // forgiving, so a near miss is never shown
+        const wantsHandoff = reply.search(HANDOFF) !== -1;
+        reply = reply.replace(HANDOFF, '').trim();
         if (reply) {
           var parsed = parseButtons(reply);
           var clean = stripMarkdown(parsed.text);
@@ -1024,7 +1029,9 @@
       }
     } catch (err) {
       hideTyping();
-      addMessage('bot', `Connection error: ${err.message}`);
+      console.error('[tbc] chat failed', err);
+      history.pop();
+      addMessage('bot', sorryText("I'm having trouble answering right now. Please try again in a moment"));
     } finally {
       isLoading = false;
       sendBtn.disabled = false;
@@ -1041,28 +1048,29 @@
     addMessage('system', 'Connecting you to a team member\u2026', false);
     showTyping('connecting\u2026');
 
+    // Nobody to talk to, whatever the reason: show the message form, once.
+    function noAgent(text) {
+      if (mode !== MODE.CONNECTING) return;
+      hideTyping();
+      addMessage('system', text, false);
+      showLeaveForm();
+      if (zw) { try { zw.close(); } catch (e) {} }
+    }
+
     brandConfigReady.then(function () { ensureZammadWS(function () {
-      if (!window.ZammadWS) {
-        hideTyping();
-        addMessage('system', 'Live chat is unavailable right now.', false);
-        showLeaveForm();
-        return;
-      }
+      if (!window.ZammadWS) return noAgent('Live chat is unavailable right now.');
+      let answered = false;
+      setTimeout(function () { if (!answered) noAgent('Could not reach live chat.'); }, 10000);
 
       zw = new window.ZammadWS({
         host: ZAMMAD_WSS,
         chatId: CHAT_ID_OVERRIDE || brandChatId,
         debug: true,
         onStatus: function (state) {
+          answered = true;
           if (mode !== MODE.CONNECTING) return;
-          if (state === 'online') {
-            zw.startSession(window.location.href);
-          } else {
-            hideTyping();
-            addMessage('system', 'No agents are online right now.', false);
-            showLeaveForm();
-            try { zw.close(); } catch (e) {}
-          }
+          if (state === 'online') zw.startSession(window.location.href);
+          else noAgent('No agents are online right now.');
         },
         onQueue: function (position) {
           showTyping(position ? `waiting in queue (#${position})\u2026` : 'waiting for an agent\u2026');
@@ -1113,18 +1121,8 @@
           endAgentMode();
           showRating();
         },
-        onError: function (state) {
-          if (mode === MODE.AGENT) return;
-          hideTyping();
-          addMessage('system', 'No agents are available right now.', false);
-          showLeaveForm();
-        },
-        onConnectionError: function () {
-          if (mode === MODE.AGENT) return;
-          hideTyping();
-          addMessage('system', 'Could not reach live chat.', false);
-          showLeaveForm();
-        },
+        onError: function () { noAgent('No agents are available right now.'); },
+        onConnectionError: function () { noAgent('Could not reach live chat.'); },
       });
 
       zw.connect();
@@ -1173,10 +1171,6 @@
   }
 
   // ---------- LEAVE-A-MESSAGE ----------
-  function sendFailedText() {
-    return 'Sorry, we could not send your message. Please ' + (brandEmail ? 'email ' + brandEmail : 'try again later') + '.';
-  }
-
   function showLeaveForm() {
     mode = MODE.LEAVE;
     inputRow.style.display = 'none';
@@ -1192,6 +1186,7 @@
       <button class="tbc-lm-send">Send message</button>
     `;
     panel.appendChild(form);
+    messagesEl.scrollTop = messagesEl.scrollHeight; // the form takes up room, so keep the last line in view
 
     const btn = form.querySelector('.tbc-lm-send');
     btn.addEventListener('click', async function () {
@@ -1217,17 +1212,18 @@
           }),
         });
         const data = await res.json();
-        form.remove();
-        if (data && data.ok) {
+        if (data.ok) {
+          form.remove();
           addMessage('system', "Thanks \u2014 we've got your message and will email you back soon.", false);
-        } else {
-          var detail = data && (data.zammad_error || data.error) ? ' (' + (data.zammad_error || data.error) + ')' : '';
-          addMessage('system', sendFailedText() + detail, false);
+          return;
         }
+        addMessage('system', data.error, false);
       } catch (e) {
-        form.remove();
-        addMessage('system', sendFailedText(), false);
+        addMessage('system', sorryText("We couldn't send your message. Please try again in a moment"), false);
       }
+      // Keep the form, so what they typed isn't lost.
+      btn.disabled = false;
+      btn.textContent = 'Send message';
     });
   }
 

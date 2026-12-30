@@ -12,15 +12,10 @@
 import { config } from 'dotenv';
 config({ path: '.env.local' });
 import { postTicket } from './chat-ticket.js';
+import { sorry, tooLong } from '../lib/guard.js';
 
 const ZAMMAD_API_URL = process.env.ZAMMAD_API_URL || 'http://localhost:8080/api/v1';
 const ZAMMAD_API_TOKEN = process.env.ZAMMAD_API_TOKEN || '';
-
-function setCors(res) {
-  res.setHeader('Access-Control-Allow-Origin', process.env.ALLOWED_ORIGIN || '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-}
 
 function authHeaders() {
   return {
@@ -30,20 +25,18 @@ function authHeaders() {
 }
 
 export default async function handler(req, res) {
-  setCors(res);
-  if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
 
   try {
     const { brand, name, email, phone, message, transcript, url } = req.body || {};
     if (!email || !message) {
-      return res.status(400).json({ error: 'email and message are required' });
+      return sorry(req, res, 400, 'Please enter your email and a message');
+    }
+    if (tooLong(message)) {
+      return sorry(req, res, 400, 'That message is too long for us to read. Please send a shorter one');
     }
 
-    if (!ZAMMAD_API_TOKEN) {
-      console.error('ZAMMAD_API_TOKEN is not set in .env.local');
-      return res.status(500).json({ ok: false, error: 'Server missing ZAMMAD_API_TOKEN' });
-    }
+    if (!ZAMMAD_API_TOKEN) throw new Error('ZAMMAD_API_TOKEN is not set');
 
     const customerName = (name && name.trim()) || email.split('@')[0];
 
@@ -74,16 +67,7 @@ export default async function handler(req, res) {
 
     const r = await postTicket(ticketPayload, brand);
 
-    if (!r.ok) {
-      const errText = await r.text();
-      console.error('Zammad ticket create failed:', r.status, errText);
-      return res.status(502).json({
-        ok: false,
-        error: 'Could not create ticket',
-        zammad_status: r.status,
-        zammad_error: errText.slice(0, 300),
-      });
-    }
+    if (!r.ok) throw new Error(`Zammad ${r.status} ${(await r.text()).slice(0, 300)}`);
 
     // Best-effort: update the customer's phone number if provided
     if (phone) {
@@ -110,6 +94,6 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, ticket_number: ticket.number });
   } catch (err) {
     console.error('leave-message error:', err);
-    return res.status(500).json({ ok: false, error: err.message });
+    return sorry(req, res, 500, "We couldn't send your message. Please try again in a moment");
   }
 }

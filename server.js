@@ -18,13 +18,13 @@ import chatTicketHandler from './api/chat-ticket.js';
 import uploadHandler from './api/upload.js';
 import agentAliasHandler from './api/agent-alias.js';
 import { publicBrandConfig, brandOrigins } from './brands.js';
+import { limit, sorry } from './lib/guard.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
+app.set('trust proxy', 1); // req.ip = the last X-Forwarded-For entry, the one nginx adds
 app.use(express.static(path.join(__dirname, 'public')));
 
 const ALLOWED = brandOrigins();
@@ -39,6 +39,13 @@ function corsFor(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 }
+// The only place this is set, so all 9 stores can use every route, and the widget
+// can also read a limit or size error.
+app.use('/api', (req, res, next) => {
+  corsFor(req, res);
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
 
 app.get('/health', (req, res) => {
   res.json({ ok: true, uptime: Math.round(process.uptime()), timestamp: new Date().toISOString() });
@@ -46,22 +53,30 @@ app.get('/health', (req, res) => {
 
 // Public per-brand config for the widget (accent color, header, greeting, contact).
 app.get('/api/brand-config', (req, res) => {
-  corsFor(req, res);
   res.json(publicBrandConfig(req.query.brand));
 });
-app.options('/api/brand-config', (req, res) => { corsFor(req, res); res.status(204).end(); });
+app.get('/api/agent-alias', agentAliasHandler);
 
-app.post('/api/chat', handler);
-app.options('/api/chat', handler);
-app.all('/api/leave-message', leaveMessageHandler);
-app.all('/api/rate', rateHandler);
-app.all('/api/chat-ticket', chatTicketHandler);
-app.all('/api/upload', uploadHandler);
-app.all('/api/agent-alias', agentAliasHandler);
+// limit(n) = n POSTs per visitor per 10 minutes. It runs before the body is read.
+// One chat message makes 1 /api/chat call and up to 2 /api/chat-ticket calls. The
+// numbers leave room for several shoppers behind one office or mobile address.
+const json = express.json({ limit: '1mb' });
+app.all('/api/chat', limit(60), json, handler);
+app.all('/api/chat-ticket', limit(150), json, chatTicketHandler);
+app.all('/api/leave-message', limit(10), json, leaveMessageHandler);
+app.all('/api/rate', limit(20), json, rateHandler);
+app.all('/api/upload', limit(20), express.json({ limit: '14mb' }), uploadHandler); // a 10 MB photo as base64
 
 app.use((err, req, res, next) => {
-  console.error('Unhandled error:', err);
-  res.status(500).json({ error: 'Internal server error' });
+  if (res.headersSent) return next(err);
+  if (err.type === 'entity.too.large') {
+    return sorry(req, res, 413, req.path === '/api/upload'
+      ? 'That photo is over 10 MB. Please send a smaller one'
+      : 'That message is too long for us to read. Please send a shorter one');
+  }
+  // A body-parser error carries the request body, so log only its type.
+  console.error(`[server] ${req.method} ${req.path}:`, err.type || err);
+  return sorry(req, res, err.status || 500, 'Something went wrong on our side. Please try again in a moment');
 });
 
 const PORT = parseInt(process.env.PORT || '3000', 10);

@@ -179,6 +179,35 @@ test('no answer: no price, offer a person, and try again next time', async (t) =
   assert.match(buildSystemPrompt(BRANDS.lvp), /can't check the price right now and offer to connect/);
 });
 
+test('a warning is logged when mpn or must_ship_freight is missing from a whole reply', async (t) => {
+  const log = t.mock.method(console, 'warn', () => {});
+  const hide = (code, some = () => true) => async (url, options) => {
+    if (!url.endsWith('/graphql')) { const r = reply; reply = null; try { return await fakeStore(url, options); } finally { reply = r; } }
+    const items = catalog.slice(0, 3).map(toMagento);
+    items.filter((_, i) => some(i)).forEach((i) => { i.custom_attributesV2.items = i.custom_attributesV2.items.filter((a) => a.code !== code); });
+    const { storeCode, domain } = BRANDS.findstone;
+    return Response.json({ data: { storeConfig: { store_code: storeCode, base_url: `${domain}/` }, products: { items } } });
+  };
+  for (const code of ['mpn', 'must_ship_freight']) {
+    cache.clear();
+    reply = hide(code);
+    await executeTool('search_products', { query: 'tile' }, { brand: 'findstone' });
+    assert.equal(log.mock.callCount(), 1, code);
+    const line = log.mock.calls[0].arguments.join(' ');
+    assert.match(line, new RegExp(`findstone: WARNING "${code}" is missing from all 3 products`));
+    assert.doesNotMatch(line, new RegExp(SECRET));
+    log.mock.resetCalls();
+  }
+  // one product without it is normal, and so is a search that finds nothing
+  cache.clear();
+  reply = hide('mpn', (i) => i === 0);
+  await executeTool('search_products', { query: 'tile' }, { brand: 'findstone' });
+  reply = null;
+  await executeTool('search_products', { query: 'nothing' }, { brand: 'findstone' });
+  await executeTool('search_products', { query: 'mosaic' }, { brand: 'findstone' });
+  assert.equal(log.mock.callCount(), 0);
+});
+
 test('answers are cached for 10 minutes, per store', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1e12 });
   await search('premium black');
@@ -319,6 +348,13 @@ test('minimum thickness: confirmed matches only, or unconfirmed ones marked as s
   assert.match(buildSystemPrompt(BRANDS.findstone), /marked thickness "unconfirmed"/);
 });
 
+test('rounding up to full boxes is never called waste', async () => {
+  const note = async (square_feet) => (await executeTool('estimate_order_cost', { product: CODE, square_feet }, { brand: 'tilesbay' })).roundingNote;
+  assert.match(await note(85), /85 was rounded up to 10 full boxes.*No allowance for waste/);
+  assert.equal(await note(90), undefined); // exactly 10 boxes, nothing was rounded
+  assert.match(buildSystemPrompt(BRANDS.lvp), /only ONE reason a customer gets more than they asked for: we sell full boxes/);
+});
+
 test('coverage: boxes only when the box size is known', async () => {
   const room = { room_length_ft: 10, room_width_ft: 10 };
   const cover = (more) => executeTool('calculate_tile_coverage', { ...room, ...more }, { brand: 'tilesbay' });
@@ -329,10 +365,12 @@ test('coverage: boxes only when the box size is known', async () => {
   assert.equal((await cover({ sqft_per_box: 9 })).boxes_to_order, 13);
 });
 
-test('leave-message returns the shared error when the Zammad token is missing', async (t) => {
-  t.mock.method(console, 'error', () => {});
+test('a missing Zammad token is logged, and the customer gets the friendly line', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   const res = { setHeader() {}, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } };
-  await leaveMessage({ method: 'POST', body: { email: 'a@example.com', message: 'hi' } }, res);
-  assert.deepEqual([res.code, res.body], [500, { ok: false, error: 'Server missing ZAMMAD_API_TOKEN' }]);
+  await leaveMessage({ method: 'POST', headers: {}, body: { brand: 'lvp', email: 'a@example.com', message: 'hi' } }, res);
+  const { email, phone } = BRANDS.lvp.contact;
+  assert.deepEqual([res.code, res.body], [500, { ok: false, error: `We couldn't send your message. Please try again in a moment, or reach us at ${email} or ${phone}.` }]);
+  assert.match(String(log.mock.calls[0].arguments[1]), /ZAMMAD_API_TOKEN is not set/);
   assert.equal(calls.length, 0); // Zammad was never called
 });
