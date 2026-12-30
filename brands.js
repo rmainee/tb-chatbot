@@ -25,6 +25,13 @@ const DEFAULT = {
   teaserHook: "👋 Got a project in mind?",
   teaserSub: "I can help you find the right product and figure out how much you need.",
   cta: 'Need Help?',
+
+  // Cost settings, used by lib/estimate.js. These apply to every store; to change
+  // one store, put the same key on that brand below.
+  smallOrderFee: 25,           // dollars; 0 = this store has no such fee
+  smallOrderCutoff: 200,       // product cost in dollars, before shipping; orders
+                               // BELOW it pay the fee, exactly 200 doesn't.
+  ratesFile: 'tablerates.csv', // shipping rates, in data/
 };
 
 export const BRANDS = {
@@ -177,6 +184,12 @@ export const BRANDS = {
 export function getBrand(slug) {
   if (slug && BRANDS[slug]) return BRANDS[slug];
   return BRANDS.tilesbay;
+}
+
+// Small order fee and shipping rates for one store.
+export function costSettings(slug) {
+  const { smallOrderFee, smallOrderCutoff, ratesFile } = { ...DEFAULT, ...getBrand(slug) };
+  return { smallOrderFee, smallOrderCutoff, ratesFile };
 }
 
 // Only the fields the widget/browser is allowed to see (no api keys, no feed url).

@@ -3,6 +3,9 @@
 // Auto-creates and maintains a Zammad ticket for every chat conversation so no
 // lead is lost — even bot-only chats where the visitor never hands off.
 //
+// Every call also carries `brand` (the store's slug). Tickets go to that brand's
+// zammadGroup, or to ZAMMAD_GROUP if Zammad won't take it.
+//
 // Actions (field `action` in the body):
 //   'message'  -> create the ticket on first exchange, then append each exchange
 //                 Body: { client_id, customerMsg, botReply, name?, email?, url? }
@@ -20,6 +23,7 @@ import { config } from 'dotenv';
 config({ path: '.env.local' });
 
 import { getClientIp, geoLookup } from '../lib/geoip.js';
+import { BRANDS } from '../brands.js';
 
 const ZAMMAD_API_URL = process.env.ZAMMAD_API_URL || 'http://localhost:8080/api/v1';
 const ZAMMAD_API_TOKEN = process.env.ZAMMAD_API_TOKEN || '';
@@ -34,7 +38,7 @@ setInterval(() => {
   for (const [k, v] of sessionTickets.entries()) {
     if ((v.lastSeen || 0) < cutoff) sessionTickets.delete(k);
   }
-}, 30 * 60 * 1000);
+}, 30 * 60 * 1000).unref();
 
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', process.env.ALLOWED_ORIGIN || '*');
@@ -57,7 +61,23 @@ function splitName(name) {
   return { first: parts[0] || '', last: parts.slice(1).join(' ') || '' };
 }
 
-async function createTicket({ customerMsg, botReply, name, email, url, location, deviceType, pageHistory }) {
+// Create a ticket in the brand's group. If Zammad refuses (unknown group, or no
+// permission on it), retry in the default group so the lead is never lost.
+// Also used by /api/leave-message. Returns the fetch Response.
+export async function postTicket(payload, brandSlug) {
+  const create = (group) => fetch(`${ZAMMAD_API_URL}/tickets`, {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify({ ...payload, group }),
+  });
+  const group = BRANDS[brandSlug]?.zammadGroup || DEFAULT_GROUP;
+  const r = await create(group);
+  const refused = r.status >= 400 && r.status < 500;
+  if (!refused || group === DEFAULT_GROUP) return r;
+  const why = await r.text().catch(() => '');
+  console.error(`[zammad] ${brandSlug}: ticket refused in group "${group}" (${r.status} ${why.slice(0, 200)}), using "${DEFAULT_GROUP}"`);
+  return create(DEFAULT_GROUP);
+}
+
+async function createTicket({ brand, customerMsg, botReply, name, email, url, location, deviceType, pageHistory }) {
   const customerField = email
     ? { customer_id: `guess:${email}` }
     : { customer_id: 'guess:guest@tilesbay-chat.local' };
@@ -84,7 +104,6 @@ async function createTicket({ customerMsg, botReply, name, email, url, location,
 
   const payload = {
     title: `Website chat — ${displayName}`,
-    group: DEFAULT_GROUP,
     ...customerField,
     tags: 'website-chat',
     article: {
@@ -97,9 +116,7 @@ async function createTicket({ customerMsg, botReply, name, email, url, location,
     },
   };
 
-  const r = await fetch(`${ZAMMAD_API_URL}/tickets`, {
-    method: 'POST', headers: authHeaders(), body: JSON.stringify(payload),
-  });
+  const r = await postTicket(payload, brand);
   if (!r.ok) {
     const t = await r.text();
     console.error('chat-ticket create failed:', r.status, t.slice(0, 200));
@@ -125,6 +142,7 @@ async function appendExchange(ticketId, customerMsg, botReply) {
   const r = await fetch(`${ZAMMAD_API_URL}/ticket_articles`, {
     method: 'POST', headers: authHeaders(), body: JSON.stringify(article),
   });
+  if (!r.ok) console.error('chat-ticket append failed:', r.status, 'ticket', ticketId);
   return r.ok;
 }
 
@@ -289,7 +307,7 @@ export default async function handler(req, res) {
     }
 
     // default action: 'message'
-    const { customerMsg, botReply, name, email, url, deviceType, pageHistory } = req.body;
+    const { brand, customerMsg, botReply, name, email, url, deviceType, pageHistory } = req.body;
     if (!customerMsg) return res.status(400).json({ ok: false, error: 'customerMsg required' });
 
     if (existing && existing.ticketId) {
@@ -305,7 +323,7 @@ export default async function handler(req, res) {
     const location = geo ? geo.label : null;
 
     const ticketId = await createTicket({
-      customerMsg, botReply: botReply || '', name, email, url,
+      brand, customerMsg, botReply: botReply || '', name, email, url,
       location, deviceType, pageHistory,
     });
     if (!ticketId) return res.status(502).json({ ok: false, error: 'create failed' });

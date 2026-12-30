@@ -1,5 +1,5 @@
 // POST /api/leave-message
-// Body: { name, email, phone, message, transcript, url }
+// Body: { brand, name, email, phone, message, transcript, url }
 //
 // Creates a ticket in Zammad via its REST API when no agent is online,
 // so the offline customer's message + bot transcript reach the team.
@@ -7,14 +7,14 @@
 // Requires these env vars in .env.local:
 //   ZAMMAD_API_URL    e.g. http://localhost:8080/api/v1   (internal, bypasses nginx allowlist)
 //   ZAMMAD_API_TOKEN  a Zammad token with ticket.agent permission
-//   ZAMMAD_GROUP      destination group, e.g. "TB"
+//   ZAMMAD_GROUP      fallback group; normally the brand's zammadGroup is used
 
 import { config } from 'dotenv';
 config({ path: '.env.local' });
+import { postTicket } from './chat-ticket.js';
 
 const ZAMMAD_API_URL = process.env.ZAMMAD_API_URL || 'http://localhost:8080/api/v1';
-const ZAMMAD_API_TOKEN = process.env.ZAMMAD_API_TOKEN || 'QEZ5YRDLhKRRTobzt8TJPQwzvw4hzE_A5Ls63mPVuTtlr3pL4EJLmt-HTvjGrK4q';
-const ZAMMAD_GROUP = process.env.ZAMMAD_GROUP || 'TB';
+const ZAMMAD_API_TOKEN = process.env.ZAMMAD_API_TOKEN || '';
 
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', process.env.ALLOWED_ORIGIN || '*');
@@ -35,7 +35,7 @@ export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
 
   try {
-    const { name, email, phone, message, transcript, url } = req.body || {};
+    const { brand, name, email, phone, message, transcript, url } = req.body || {};
     if (!email || !message) {
       return res.status(400).json({ error: 'email and message are required' });
     }
@@ -60,7 +60,6 @@ export default async function handler(req, res) {
 
     const ticketPayload = {
       title: `Live chat (offline) — ${customerName}`,
-      group: ZAMMAD_GROUP,
       // 'guess:<email>' tells Zammad to find-or-create the customer by email.
       customer_id: `guess:${email}`,
       article: {
@@ -73,11 +72,7 @@ export default async function handler(req, res) {
       },
     };
 
-    const r = await fetch(`${ZAMMAD_API_URL}/tickets`, {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify(ticketPayload),
-    });
+    const r = await postTicket(ticketPayload, brand);
 
     if (!r.ok) {
       const errText = await r.text();

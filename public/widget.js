@@ -51,7 +51,8 @@
   var deviceType = /Mobi|Android/i.test(navigator.userAgent) ? 'Mobile' : 'Desktop';
 
   const ZAMMAD_WSS = scriptEl.getAttribute('data-zammad') || 'wss://crm.tilesbay.net/ws';
-  const ZAMMAD_CHAT_ID = parseInt(scriptEl.getAttribute('data-chat-id') || '1', 10);
+  // Optional override; normally the chat id comes from /api/brand-config.
+  const CHAT_ID_OVERRIDE = parseInt(scriptEl.getAttribute('data-chat-id'), 10) || null;
 
   // ---- Load the WebSocket module if not already present ----
   function ensureZammadWS(cb) {
@@ -636,7 +637,7 @@
   panel.innerHTML = `
     <div class="tbc-header">
       <span class="tbc-header-title">
-        <span class="tbc-title-text">Tilesbay Assistant</span>
+        <span class="tbc-title-text">Assistant</span>
       </span>
       <button class="tbc-close" aria-label="Close">&times;</button>
     </div>
@@ -646,7 +647,7 @@
     </div>
     <div class="tbc-composer">
       <div class="tbc-composer-card">
-        <input class="tbc-input" type="text" placeholder="Chat with Tilesbay..." />
+        <input class="tbc-input" type="text" placeholder="Chat with us..." />
         <input class="tbc-file-input" type="file" accept="image/jpeg" style="display:none;" />
         <div class="tbc-composer-footer">
           <div class="tbc-composer-tools">
@@ -688,18 +689,31 @@
   let isLoading = false;
   let zw = null;
   let agentTypingTimer = null;
-  // Brand-specific bits, overridden by /api/brand-config on load.
+  // Brand-specific bits, overridden by /api/brand-config on load. Neutral until
+  // then, so no store ever shows another store's name or email.
+  let brandName = '';
+  let brandHeader = 'Assistant';
+  let brandEmail = '';
+  let brandChatId = 1;
   let brandGreeting = "Hi! I can help you find the right product or work out how much you need. What are you working on?";
 
   // Fetch this store's config and apply its accent color, header, and greeting.
-  (function loadBrandConfig() {
-    fetch(BRAND_CONFIG_URL)
+  // Live chat waits for this so it always opens the right store's chat.
+  const brandConfigReady = (function loadBrandConfig() {
+    return fetch(BRAND_CONFIG_URL)
       .then(function (r) { return r.json(); })
       .then(function (cfg) {
         if (!cfg) return;
         if (cfg.accent) host.style.setProperty('--tbc-accent', cfg.accent);
         if (cfg.accentSoft) host.style.setProperty('--tbc-accent-soft', cfg.accentSoft);
-        if (cfg.header && titleText) titleText.textContent = cfg.header;
+        if (cfg.header) { brandHeader = cfg.header; titleText.textContent = cfg.header; }
+        if (cfg.name) {
+          brandName = cfg.name;
+          inputEl.placeholder = 'Chat with ' + cfg.name + '...';
+          messagesEl.querySelectorAll('.tbc-row.bot .tbc-row-avatar').forEach(function (a) { a.textContent = avatarFor('bot'); });
+        }
+        if (cfg.contact && cfg.contact.email) brandEmail = cfg.contact.email;
+        if (cfg.zammadChatId) brandChatId = cfg.zammadChatId;
         if (cfg.greeting) {
           brandGreeting = cfg.greeting;
           // If the panel is already open on the default greeting, update it.
@@ -710,7 +724,7 @@
         if (cfg.teaserHook && teaserHookEl) teaserHookEl.textContent = cfg.teaserHook;
         if (cfg.teaserSub && teaserSubEl) teaserSubEl.textContent = cfg.teaserSub;
       })
-      .catch(function () { /* keep defaults if config can't load */ });
+      .catch(function (e) { console.error('[tbc] brand config failed to load, using defaults', e); });
   })();
 
   // ---------- Helpers ----------
@@ -736,12 +750,12 @@
   function labelFor(kind) {
     if (kind === 'user') return 'You';
     if (kind === 'agent') return agentDisplayName;
-    return 'Tilesbay Assistant';
+    return brandHeader;
   }
   function avatarFor(kind) {
     if (kind === 'user') return 'Y';
     if (kind === 'agent') return (agentDisplayName[0] || 'A').toUpperCase();
-    return 'T';
+    return (brandName[0] || 'A').toUpperCase();
   }
 
   function addMessage(kind, text, recordInTranscript) {
@@ -918,6 +932,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'contact',
+          brand: BRAND,
           client_id: CLIENT_ID,
           name: contact.name || null,
           email: contact.email,
@@ -933,6 +948,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'message',
+          brand: BRAND,
           client_id: CLIENT_ID,
           customerMsg: customerMsg,
           botReply: botReply,
@@ -954,6 +970,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'handoff',
+          brand: BRAND,
           client_id: CLIENT_ID,
           group: group || null,
           agentName: agentName || null,
@@ -1024,7 +1041,7 @@
     addMessage('system', 'Connecting you to a team member\u2026', false);
     showTyping('connecting\u2026');
 
-    ensureZammadWS(function () {
+    brandConfigReady.then(function () { ensureZammadWS(function () {
       if (!window.ZammadWS) {
         hideTyping();
         addMessage('system', 'Live chat is unavailable right now.', false);
@@ -1034,7 +1051,7 @@
 
       zw = new window.ZammadWS({
         host: ZAMMAD_WSS,
-        chatId: ZAMMAD_CHAT_ID,
+        chatId: CHAT_ID_OVERRIDE || brandChatId,
         debug: true,
         onStatus: function (state) {
           if (mode !== MODE.CONNECTING) return;
@@ -1111,12 +1128,12 @@
       });
 
       zw.connect();
-    });
+    }); });
   }
 
   function endAgentMode() {
     mode = MODE.BOT;
-    titleText.textContent = 'Tilesbay Assistant';
+    titleText.textContent = brandHeader;
     agentDisplayName = 'Agent';
     if (statusDot) statusDot.classList.remove('online');
     var statusTextEl = panel.querySelector('.tbc-status-text');
@@ -1156,6 +1173,10 @@
   }
 
   // ---------- LEAVE-A-MESSAGE ----------
+  function sendFailedText() {
+    return 'Sorry, we could not send your message. Please ' + (brandEmail ? 'email ' + brandEmail : 'try again later') + '.';
+  }
+
   function showLeaveForm() {
     mode = MODE.LEAVE;
     inputRow.style.display = 'none';
@@ -1189,6 +1210,7 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            brand: BRAND,
             name, email, phone, message: msg,
             transcript: buildTranscriptText(),
             url: window.location.href,
@@ -1200,11 +1222,11 @@
           addMessage('system', "Thanks \u2014 we've got your message and will email you back soon.", false);
         } else {
           var detail = data && (data.zammad_error || data.error) ? ' (' + (data.zammad_error || data.error) + ')' : '';
-          addMessage('system', 'Sorry, we could not send your message. Please email csr@tilesbay.com.' + detail, false);
+          addMessage('system', sendFailedText() + detail, false);
         }
       } catch (e) {
         form.remove();
-        addMessage('system', 'Sorry, we could not send your message. Please email csr@tilesbay.com.', false);
+        addMessage('system', sendFailedText(), false);
       }
     });
   }
